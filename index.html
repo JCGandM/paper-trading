@@ -1904,6 +1904,48 @@ async function getPendingBuyCost() {
   } catch { return 0; }
 }
 
+
+// ── Share quantities sent to Alpaca ─────────────────────────────────────
+// You type FUND-SIZED shares; Alpaca receives shares ÷ multiplier
+// (at 10×: 250 typed → 25 sent). When that isn't a whole number it becomes a
+// fractional order, which Alpaca only accepts for fractionable stocks on
+// market/limit/stop/stop-limit DAY orders, and never for opening a short.
+// Otherwise we round DOWN to whole Alpaca shares (= multiples of the
+// multiplier on screen) and say so, instead of letting the order bounce.
+const assetCache = {};
+async function getAsset(sym) {
+  if (assetCache[sym]) return assetCache[sym];
+  try { assetCache[sym] = await tapi(`/v2/assets/${encodeURIComponent(sym)}`); } catch { assetCache[sym] = {}; }
+  return assetCache[sym];
+}
+const roundQty = q => Math.round(q * 1e9) / 1e9;   // Alpaca accepts up to 9 decimals
+
+// Mutates body.qty. Returns { ok, note, displayQty }.
+async function fitQtyToAlpaca(body) {
+  let real = roundQty(parseFloat(body.qty));
+  if (!(real > 0)) return { ok: false, note: 'Quantity must be above zero.' };
+  if (Number.isInteger(real)) { body.qty = String(real); return { ok: true, note: '', displayQty: real * MULTIPLIER }; }
+
+  const fracTypes = ['market', 'limit', 'stop', 'stop_limit'];
+  let why = '';
+  if (body.time_in_force !== 'day' || !fracTypes.includes(body.type)) why = 'this order type needs whole shares';
+  else {
+    const held = Math.max(0, parseFloat((positions.find(p => p.symbol === body.symbol) || {}).qty || 0));
+    if (body.side === 'sell' && real > held + 1e-9) why = 'short sales need whole shares';
+    else {
+      const a = await getAsset(body.symbol);
+      if (a && a.fractionable === false) why = `${body.symbol} can't be traded in fractions on Alpaca`;
+    }
+  }
+  if (!why) { body.qty = String(real); return { ok: true, note: '', displayQty: real * MULTIPLIER }; }
+
+  const whole = Math.floor(real + 1e-9);
+  if (whole < 1) return { ok: false, note: `${why} — minimum is ${MULTIPLIER.toLocaleString()} shares at ${MULTIPLIER}×.` };
+  body.qty = String(whole);
+  return { ok: true, displayQty: whole * MULTIPLIER,
+           note: `Rounded down to ${(whole * MULTIPLIER).toLocaleString()} shares (${why}; at ${MULTIPLIER}× use multiples of ${MULTIPLIER}).` };
+}
+
 async function submitOrder() {
   const sym   = document.getElementById('ot-sym').value.trim().toUpperCase();
   const qty   = document.getElementById('ot-qty').value;
@@ -1983,6 +2025,9 @@ async function submitOrder() {
   }
 
   btn.textContent = 'Submitting…';
+  const fit = await fitQtyToAlpaca(body);
+  if (!fit.ok) { btn.disabled = false; setSide(side); return otErr(fit.note); }
+  if (fit.note) { document.getElementById('ot-qty').value = fit.displayQty; otErr(fit.note); errEl.style.color = 'var(--amber)'; }
   try {
     await tapi('/v2/orders', { method:'POST', body:JSON.stringify(body) });
     ['ot-qty','ot-limit','ot-stop','ot-trail'].forEach(id => document.getElementById(id).value = '');
@@ -2113,6 +2158,9 @@ async function submitATOrder() {
   }
 
   btn.textContent = 'Submitting…';
+  const fit = await fitQtyToAlpaca(body);
+  if (!fit.ok) { btn.disabled = false; setATMode(atMode); alert(fit.note); return; }
+  if (fit.note) alert(fit.note);
   try {
     await tapi('/v2/orders', { method:'POST', body:JSON.stringify(body) });
     closeATPanel();
@@ -4052,7 +4100,7 @@ function renderBatchRows() {
       pending:    '<span style="color:var(--dim)">—</span>',
       fetching:   '<span style="color:var(--blue)">fetching…</span>',
       submitting: '<span style="color:var(--amber)">submitting…</span>',
-      filled:     '<span style="color:var(--green)">✓ submitted</span>',
+      filled:     r.errorMsg ? `<span style="color:var(--amber)" title="${r.errorMsg}">✓ submitted (rounded)</span>` : '<span style="color:var(--green)">✓ submitted</span>',
       error:      `<span style="color:var(--red)" title="${r.errorMsg||''}">✗ error</span>`
     }[r.status] || '—';
 
@@ -4213,6 +4261,9 @@ async function submitBatch() {
       const body = { symbol: r.symbol, qty: (parseFloat(r.shares) / MULTIPLIER).toString(), side: r.side, type: orderType, time_in_force: tif };
       // For limit orders, use fetched price
       if (orderType === 'limit' && r.price) body.limit_price = r.price.toFixed(2);
+      const fit = await fitQtyToAlpaca(body);
+      if (!fit.ok) throw new Error(fit.note);
+      if (fit.note) { r.shares = String(fit.displayQty); r.errorMsg = fit.note; }
       await tapi('/v2/orders', { method: 'POST', body: JSON.stringify(body) });
       r.status = 'filled';
       succeeded++;
@@ -4225,7 +4276,9 @@ async function submitBatch() {
   }));
 
   if (succeeded) {
-    resEl.textContent = `✓ ${succeeded} order${succeeded>1?'s':''} submitted successfully${failed ? `, ${failed} failed` : ''}.`;
+    const rounded = toSubmit.filter(r => r.status === 'filled' && r.errorMsg).map(r => `${r.symbol} → ${Number(r.shares).toLocaleString()}`);
+    resEl.textContent = `✓ ${succeeded} order${succeeded>1?'s':''} submitted successfully${failed ? `, ${failed} failed` : ''}.` +
+      (rounded.length ? ` Rounded to whole Alpaca shares: ${rounded.join(', ')}.` : '');
     resEl.style.display = 'block';
     await refresh();
     // Clear successful rows after a short delay
