@@ -5324,6 +5324,12 @@ async function startApp() {
 }
 
 (function boot() {
+  // One-time move: backups used to go to the PUBLIC app repo. Point any browser
+  // still set to it at the private data repo instead.
+  try {
+    if ((localStorage.getItem('pp_gh_repo') || '').toLowerCase() === 'jcgandm/paper-trading')
+      localStorage.setItem('pp_gh_repo', 'JCGandM/paperport-data');
+  } catch {}
   // Read everything fresh directly from localStorage — no variable chain to fail
   let ports = {};
   try { ports = JSON.parse(localStorage.getItem('pp_portfolios') || '{}'); } catch { ports = {}; }
