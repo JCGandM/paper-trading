@@ -1816,7 +1816,8 @@ const BENCH_TTL = 15 * 60 * 1000;  // 15 min
 // the desktop's richer 'manual' snapshots — mobile uses source 'auto-mobile').
 function autoLogDaily(eqRaw, cashRaw, investedRaw) {
   try {
-    const td = new Date().toISOString().split('T')[0];
+    const td = etDate();                                   // New York date, not UTC
+    if (!isWeekdayDate(td) || etMinutes() < 570) return;   // trading days, after the open
     if (dailyLog.some(e => e.date === td)) return;  // already logged today
     const snap = {
       date: td,
@@ -2331,17 +2332,32 @@ function renderAnalytics() {
 }
 
 
-// One entry per date for calculations. The log can hold several snapshots of
-// the same day (desktop 'auto', 'manual', and phone 'auto-mobile'); counting
-// them all would double-weight those days in Sharpe/vol/drawdown and charts.
-// Preference: manual > auto (desktop) > anything else (e.g. auto-mobile).
+// ── New York (market) dates ─────────────────────────────────────────────
+// Snapshots used to be labelled with the UTC date, so anything taken after
+// ~8pm New York time got TOMORROW's date (and Friday evenings became Saturday
+// entries). Everything date-like for the market now uses New York time.
+const _etFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+const _etHM  = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false });
+function etDate(d = new Date()) { return _etFmt.format(d); }                 // "YYYY-MM-DD"
+function etMinutes(d = new Date()) { const [h, m] = _etHM.format(d).split(':').map(Number); return (h % 24) * 60 + m; }
+function isWeekdayDate(iso) { const g = new Date(iso + 'T12:00:00Z').getUTCDay(); return g !== 0 && g !== 6; }
+
+// One entry per TRADING day for calculations, keyed by the New York date the
+// snapshot was actually taken (from its timestamp), weekends dropped.
+// Preference within a day: taken after the 4pm close > manual > desktop auto
+// > phone; ties → the later snapshot. Stored entries are never modified.
 const LOG_SOURCE_RANK = { manual: 3, auto: 2 };
 function dailySeries(log = dailyLog) {
   const best = new Map();
   for (const e of log || []) {
-    const cur = best.get(e.date);
-    const r = LOG_SOURCE_RANK[e.source] || 1, cr = cur ? (LOG_SOURCE_RANK[cur.source] || 1) : 0;
-    if (!cur || r > cr || (r === cr && (e.timestamp || '') > (cur.timestamp || ''))) best.set(e.date, e);
+    const t = e.timestamp ? new Date(e.timestamp) : null;
+    const d = (t && !isNaN(t)) ? etDate(t) : e.date;
+    if (!d || !isWeekdayDate(d)) continue;
+    const afterClose = (t && !isNaN(t)) ? (etMinutes(t) >= 960 || d !== e.date) : false;
+    const score = (afterClose ? 10 : 0) + (LOG_SOURCE_RANK[e.source] || 1);
+    const cur = best.get(d);
+    if (!cur || score > cur._score || (score === cur._score && (e.timestamp || '') > (cur.timestamp || '')))
+      best.set(d, { ...e, date: d, _score: score });
   }
   return [...best.values()].sort((a, b) => a.date.localeCompare(b.date));
 }

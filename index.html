@@ -1280,7 +1280,38 @@ function pp2(n) { if (n == null || isNaN(n)) return '—'; const v = parseFloat(
 function cls(n) { return parseFloat(n) >= 0 ? 'pos' : 'neg'; }
 function fdt(iso) { if (!iso) return '—'; return new Date(iso).toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}); }
 function fdate(iso) { if (!iso) return '—'; return new Date(iso).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}); }
-function today() { return new Date().toISOString().split('T')[0]; }
+function today() { return etDate(); }   // market (New York) date
+
+// ── New York (market) dates ─────────────────────────────────────────────
+// Snapshots used to be labelled with the UTC date, so anything taken after
+// ~8pm New York time got TOMORROW's date (and Friday evenings became Saturday
+// entries). Everything date-like for the market now uses New York time.
+const _etFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+const _etHM  = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false });
+function etDate(d = new Date()) { return _etFmt.format(d); }                 // "YYYY-MM-DD"
+function etMinutes(d = new Date()) { const [h, m] = _etHM.format(d).split(':').map(Number); return (h % 24) * 60 + m; }
+function isWeekdayDate(iso) { const g = new Date(iso + 'T12:00:00Z').getUTCDay(); return g !== 0 && g !== 6; }
+
+// One entry per TRADING day for calculations, keyed by the New York date the
+// snapshot was actually taken (from its timestamp), weekends dropped.
+// Preference within a day: taken after the 4pm close > manual > desktop auto
+// > phone; ties → the later snapshot. Stored entries are never modified.
+const LOG_SOURCE_RANK = { manual: 3, auto: 2 };
+function dailySeries(log = dailyLog) {
+  const best = new Map();
+  for (const e of log || []) {
+    const t = e.timestamp ? new Date(e.timestamp) : null;
+    const d = (t && !isNaN(t)) ? etDate(t) : e.date;
+    if (!d || !isWeekdayDate(d)) continue;
+    const afterClose = (t && !isNaN(t)) ? (etMinutes(t) >= 960 || d !== e.date) : false;
+    const score = (afterClose ? 10 : 0) + (LOG_SOURCE_RANK[e.source] || 1);
+    const cur = best.get(d);
+    if (!cur || score > cur._score || (score === cur._score && (e.timestamp || '') > (cur.timestamp || '')))
+      best.set(d, { ...e, date: d, _score: score });
+  }
+  return [...best.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
 
 // ══════════════════════════════════════
 // DATA LOADING
@@ -1350,7 +1381,7 @@ function computeDayPL() {
 // Kept lightweight: only fetches today's activities, runs on full refreshes.
 async function computeTodayRealized() {
   try {
-    const today = new Date().toISOString().split('T')[0];
+    const today = etDate();
     const fills = await tapi(`/v2/account/activities/FILL?date=${today}&page_size=100`);
     if (!Array.isArray(fills) || !fills.length) { todayRealizedPL = 0; return; }
 
@@ -2171,21 +2202,6 @@ function showTab(name) {
 // DAILY LOG
 // ══════════════════════════════════════
 
-// One entry per date for calculations. The log can hold several snapshots of
-// the same day (desktop 'auto', 'manual', and phone 'auto-mobile'); counting
-// them all would double-weight those days in Sharpe/vol/drawdown and charts.
-// Preference: manual > auto (desktop) > anything else (e.g. auto-mobile).
-const LOG_SOURCE_RANK = { manual: 3, auto: 2 };
-function dailySeries(log = dailyLog) {
-  const best = new Map();
-  for (const e of log || []) {
-    const cur = best.get(e.date);
-    const r = LOG_SOURCE_RANK[e.source] || 1, cr = cur ? (LOG_SOURCE_RANK[cur.source] || 1) : 0;
-    if (!cur || r > cr || (r === cr && (e.timestamp || '') > (cur.timestamp || ''))) best.set(e.date, e);
-  }
-  return [...best.values()].sort((a, b) => a.date.localeCompare(b.date));
-}
-
 function loadDailyLog() {
   try { dailyLog = JSON.parse(localStorage.getItem(`pp_${activePortId}_daily_log`) || '[]'); }
   catch { dailyLog = []; }
@@ -2199,10 +2215,18 @@ function saveDailyLog() {
 async function pushLogToGitHub() { await pushDataToGitHub(); }
 async function pullLogFromGitHub() { await pullDataFromGitHub(); }
 
+// Auto snapshot rules (New York time): weekdays only, after the 9:30 open.
+// Refreshed at most hourly while the market is open, plus once after the 4pm
+// close so each day ends with a closing value. Each save backs up to GitHub,
+// so this keeps it to a handful of syncs a day.
 function autoSnap() {
-  const td = today();
-  const exists = dailyLog.some(e => e.date === td);
-  if (!exists) takeSnap('auto');
+  const td = today(), mins = etMinutes();
+  if (!isWeekdayDate(td) || mins < 570) return;
+  const cur = dailyLog.find(e => e.date === td && e.source === 'auto');
+  if (!cur) { takeSnap('auto'); return; }
+  const t = new Date(cur.timestamp), curMins = (etDate(t) === td) ? etMinutes(t) : 0;
+  if (curMins >= 960) return;                                   // already have the close
+  if (mins >= 960 || Date.now() - t.getTime() >= 60 * 60 * 1000) takeSnap('auto');
 }
 
 function manualDailySnap() {
@@ -2258,12 +2282,13 @@ function renderDailyLog() {
   const empty = document.getElementById('log-empty');
   const count = document.getElementById('log-count');
 
-  count.textContent = dailyLog.length + ' entries';
+  const rows = dailySeries().reverse();
+  count.textContent = rows.length + ' trading days' + (dailyLog.length !== rows.length ? ` (${dailyLog.length} snapshots)` : '');
 
-  if (!dailyLog.length) { body.innerHTML = ''; empty.style.display = 'flex'; return; }
+  if (!rows.length) { body.innerHTML = ''; empty.style.display = 'flex'; return; }
   empty.style.display = 'none';
 
-  body.innerHTML = dailyLog.map(e => `<tr>
+  body.innerHTML = rows.map(e => `<tr>
     <td class="sym">${fdate(e.date)}</td>
     <td>${$$(e.equity)}</td>
     <td>${$$(e.cash)}</td>
@@ -4272,11 +4297,62 @@ function stddev(arr) {
 }
 
 // ── Core metric computations ──
+// ── Daily series from Alpaca's own account history ──────────────────────
+// Authoritative close-to-close equity for every trading day since inception,
+// split-corrected the same way as the performance chart. Used for Sharpe,
+// Sortino, drawdown, volatility and the daily P&L chart. The app's own
+// snapshot log is only the fallback when this can't be loaded.
+let alpacaDaily = null;           // { gen, ts, data: [{date, equity, day_pl_pct}] }
+let alpacaDailyLoading = null;
+const ALPACA_DAILY_TTL = 15 * 60 * 1000;
+
+function alpacaDailyFresh() {
+  return alpacaDaily && alpacaDaily.gen === portGen && (Date.now() - alpacaDaily.ts) < ALPACA_DAILY_TTL;
+}
+
+async function loadAlpacaDaily(force = false) {
+  if (!force && alpacaDailyFresh()) return alpacaDaily.data;
+  if (alpacaDailyLoading) return alpacaDailyLoading;
+  const gen = portGen;
+  alpacaDailyLoading = (async () => {
+    try {
+      const hist = await tapi(historyUrl('ITD', '1D'));
+      const pts = (hist?.timestamp || []).map((t, i) => ({ t, e: hist.equity[i] })).filter(p => p.e != null && p.e > 0);
+      if (pts.length < 2) return null;
+      const eq = await applySplitCorrectionsToEquitySeries(pts.map(p => p.t), pts.map(p => p.e), '1D');
+      const byDate = new Map();
+      pts.forEach((p, i) => { const d = tsTradingDate(p.t); if (isWeekdayDate(d)) byDate.set(d, eq[i]); });
+      // Today's point: use live split-corrected equity during/after the session
+      const td = today(), live = account._correctedEquity;
+      let dates = [...byDate.keys()].sort();
+      if (live && isWeekdayDate(td) && etMinutes() >= 570) {
+        // Only when it extends the series by exactly one trading day (or replaces today)
+        const prevWeekday = (() => { const t = new Date(td + 'T12:00:00Z'); do { t.setUTCDate(t.getUTCDate() - 1); } while (!isWeekdayDate(t.toISOString().slice(0, 10))); return t.toISOString().slice(0, 10); })();
+        const last = dates[dates.length - 1];
+        if (last === td || last === prevWeekday) { byDate.set(td, live); dates = [...byDate.keys()].sort(); }
+      }
+      const data = dates.map((d, i) => {
+        const e = byDate.get(d), prev = i ? byDate.get(dates[i - 1]) : null;
+        return { date: d, equity: md(e), day_pl_pct: prev ? (e / prev - 1) * 100 : null };
+      });
+      if (gen === portGen) alpacaDaily = { gen, ts: Date.now(), data };
+      return data;
+    } catch (e) { return null; }
+    finally { alpacaDailyLoading = null; }
+  })();
+  return alpacaDailyLoading;
+}
+
+// Series used by analytics: Alpaca history when loaded, else the snapshot log.
+function analyticsSeries() {
+  if (alpacaDailyFresh() || (alpacaDaily && alpacaDaily.gen === portGen)) return { src: 'alpaca', rows: alpacaDaily.data };
+  return { src: 'log', rows: dailySeries() };
+}
+
 function computeRiskMetrics() {
-  // Need at least 2 daily log entries for meaningful stats
-  // Daily returns as decimals, sorted oldest→newest — one per day, and only
-  // snapshots that recorded a day P&L (phone snapshots don't)
-  const sorted = dailySeries().filter(e => e.day_pl_pct != null);
+  // Daily returns, oldest→newest, one per trading day
+  const { src, rows } = analyticsSeries();
+  const sorted = rows.filter(e => e.day_pl_pct != null);
   if (sorted.length < 2) return null;
   const returns = sorted.map(e => (e.day_pl_pct || 0) / 100);
   const n = returns.length;
@@ -4314,7 +4390,7 @@ function computeRiskMetrics() {
   // Real beta needs historical market data; we note it needs more data
   const betaNote = 'Requires 30+ days of data';
 
-  return { sharpe, sortino, maxDD, annualReturn, annualVol, calmar, n, betaNote };
+  return { sharpe, sortino, maxDD, annualReturn, annualVol, calmar, n, betaNote, src };
 }
 
 function computePositionMetrics() {
@@ -4373,6 +4449,11 @@ function metricCard(label, value, sub = '', color = '') {
 
 // ── Main render ──
 function renderAnalytics() {
+  // Load Alpaca's daily history once (cached 15 min), then re-render with it
+  if (!alpacaDailyFresh() && !alpacaDailyLoading) {
+    const gen = portGen;
+    loadAlpacaDaily().then(d => { if (d && gen === portGen && document.getElementById('tab-analytics')?.classList.contains('on')) renderAnalytics(); });
+  }
   const risk = computeRiskMetrics();
   const pos  = computePositionMetrics();
 
@@ -4402,7 +4483,7 @@ function renderAnalytics() {
       metricCard('Calmar Ratio',   fmt(risk.calmar),      'Return ÷ max DD', risk.calmar != null && risk.calmar > 0 ? 'var(--green)' : 'var(--red)');
 
     const noteEl = document.getElementById('analytics-data-note');
-    noteEl.textContent = `Based on ${risk.n} trading day${risk.n !== 1 ? 's' : ''} of data. Metrics become reliable after 20+ days. Beta requires 30+ days.`;
+    noteEl.textContent = `Based on ${risk.n} trading day${risk.n !== 1 ? 's' : ''} of ${risk.src === 'alpaca' ? "Alpaca's daily account history (close to close, since inception)" : 'logged snapshots — Alpaca history not loaded yet'}. Metrics become reliable after 20+ days. Beta requires 30+ days.`;
   }
 
   // ── Position metrics ──
@@ -4506,9 +4587,9 @@ function renderRollingPL() {
     return;
   }
 
-  const sorted = dailySeries().filter(e => e.day_pl_pct != null);
+  const sorted = analyticsSeries().rows.filter(e => e.day_pl_pct != null);
   const labels = sorted.map(e => {
-    const d = new Date(e.date);
+    const d = new Date(e.date + 'T12:00:00Z');
     return d.toLocaleDateString('en-US', { month:'short', day:'numeric' });
   });
   const plData   = sorted.map(e => parseFloat((e.day_pl_pct || 0).toFixed(3)));
