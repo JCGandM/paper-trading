@@ -1863,7 +1863,7 @@ function setMaxShares() {
   const effBP = getEffectiveBP(); // raw Alpaca cash
   if (effBP <= 0) { otErr('No buying power available'); return; }
   // Max real shares = buying power / price (with 0.5% buffer so we stay out of negative)
-  const maxRealShares  = (effBP * 0.995) / px;
+  const maxRealShares  = (effBP / slippageBuffer(document.getElementById('ot-type').value)) / px;
   const maxDisplayShares = Math.floor(maxRealShares * MULTIPLIER);
   if (maxDisplayShares <= 0) { otErr('Insufficient buying power to purchase even 1 share'); return; }
   document.getElementById('ot-qty').value = maxDisplayShares;
@@ -1888,20 +1888,33 @@ async function getFreshAsk(sym) {
 }
 
 // Sum the real-dollar cost of all OPEN buy orders so stacked orders can't collectively overdraw.
+// Cash already promised to buy orders that haven't filled yet. Limit orders
+// count at their limit; market/stop orders at a fresh price plus the cushion
+// (they used to count as $0, so orders queued while the market was closed
+// could be spent twice).
 async function getPendingBuyCost() {
   try {
-    const open = await tapi('/v2/orders?status=open&limit=100');
-    return (open || [])
-      .filter(o => o.side === 'buy')
-      .reduce((sum, o) => {
-        const q  = parseFloat(o.qty || 0);
-        const px = parseFloat(o.limit_price || o.notional || 0) ||
-                   (o.notional ? parseFloat(o.notional) : 0);
-        // For limit orders use limit price; otherwise we can't know exact, use a conservative estimate
-        const refPx = parseFloat(o.limit_price) || 0;
-        return sum + (refPx ? q * refPx : 0);
-      }, 0);
+    const open = (await tapi('/v2/orders?status=open&limit=500')) || [];
+    const pxCache = {};
+    let sum = 0;
+    for (const o of open.filter(o => o.side === 'buy')) {
+      const remaining = Math.max(0, parseFloat(o.qty || 0) - parseFloat(o.filled_qty || 0));
+      if (o.limit_price) { sum += remaining * parseFloat(o.limit_price); continue; }
+      if (!o.qty && o.notional) { sum += parseFloat(o.notional); continue; }
+      if (!(o.symbol in pxCache)) pxCache[o.symbol] = (await getFreshAsk(o.symbol))?.px || 0;
+      sum += remaining * pxCache[o.symbol] * slippageBuffer('market');
+    }
+    return sum;
   } catch { return 0; }
+}
+
+// Price cushion used when checking a buy against buying power. Market orders
+// can fill above the quote; orders sent while the market is closed fill at the
+// next open, which can gap, so they get a wider cushion. Limit orders can't
+// fill above their limit, so they need none.
+function slippageBuffer(type) {
+  if (type === 'limit' || type === 'stop_limit') return 1;
+  return isMarketOpen() ? 1.005 : 1.03;
 }
 
 
@@ -1980,7 +1993,7 @@ async function submitOrder() {
   //   2) Size against price + a slippage buffer so there's a cash cushion
   //   3) Account for cash already committed to other OPEN buy orders
   //   4) Send as a genuine market order (no limit conversion)
-  const SLIPPAGE_BUFFER = 1.005;  // size against 0.5% above quote for cushion
+  const SLIPPAGE_BUFFER = slippageBuffer(type);  // 0.5% open / 3% if it will fill at the next open; none for limits
   if (side === 'buy') {
     try {
       // Layer 1: fresh price
@@ -2131,7 +2144,7 @@ async function submitATOrder() {
     try {
       const fresh = await getFreshAsk(atSym);
       if (!fresh) { btn.disabled = false; setATMode(atMode); alert('Could not get a live price for ' + atSym + '. Try again in a moment.'); return; }
-      const sizingPx    = fresh.px * 1.005;          // 0.5% buffer for slippage cushion
+      const sizingPx    = fresh.px * slippageBuffer('market');  // cushion: 0.5% open, 3% at next open
       const pendingCost = await getPendingBuyCost();
       const effBP       = getEffectiveBP() - pendingCost;
       if (effBP <= 0) { btn.disabled = false; setATMode(atMode); alert('No buying power available (other open orders are using it)'); return; }
@@ -4242,14 +4255,39 @@ async function submitBatch() {
   const toSubmit = batchRows.filter(r => r.symbol && r.shares && parseFloat(r.shares) > 0 && r.status === 'pending');
   if (!toSubmit.length) { errEl.textContent = 'No valid orders to submit.'; errEl.style.display = 'block'; return; }
 
-  // Buying power check: convert display shares to real cost before checking
-  const totalBuyCost = toSubmit
-    .filter(r => r.side === 'buy' && r.price)
-    .reduce((s, r) => s + (parseFloat(r.shares) / MULTIPLIER) * r.price, 0);
-  const bpErr = checkBuyingPower(totalBuyCost);
-  if (bpErr) { errEl.textContent = bpErr; errEl.style.display = 'block'; return; }
-
   const orderType = document.getElementById('batch-type').value;
+
+  // ── Buying-power guard (same protection as the single order ticket) ──
+  // Fresh prices, a slippage cushion, and cash already promised to open buy
+  // orders. If the buys don't fit, every buy is scaled down by the same factor
+  // (so your weights stay in proportion) instead of overspending.
+  const buys = toSubmit.filter(r => r.side === 'buy');
+  let scaleNote = '';
+  if (buys.length) {
+    const btnEl = document.getElementById('batch-submit-btn');
+    const fresh = {};
+    for (const sym of [...new Set(buys.map(r => r.symbol))]) fresh[sym] = await getFreshAsk(sym);
+    const missing = buys.filter(r => !fresh[r.symbol]).map(r => r.symbol);
+    if (missing.length) { errEl.textContent = `Couldn't get a live price for ${missing.join(', ')}. Check the symbol or try again.`; errEl.style.display = 'block'; return; }
+    buys.forEach(r => { r.price = fresh[r.symbol].px; r.priceSource = fresh[r.symbol].hasLiveAsk ? 'ask' : 'last'; });
+    const cushion  = slippageBuffer(orderType);
+    const realCost = r => (parseFloat(r.shares) / MULTIPLIER) * r.price * cushion;
+    const need     = buys.reduce((s, r) => s + realCost(r), 0);
+    const avail    = getEffectiveBP() - await getPendingBuyCost();
+    if (avail <= 0) { errEl.textContent = 'No buying power available (cash is already committed to open orders).'; errEl.style.display = 'block'; renderBatchRows(); return; }
+    if (need > avail) {
+      const factor = avail / need;
+      const tooSmall = [];
+      buys.forEach(r => {
+        const scaled = Math.floor(parseFloat(r.shares) * factor);
+        if (scaled < 1) tooSmall.push(r.symbol);
+        r.shares = String(scaled);
+      });
+      if (tooSmall.length) { errEl.textContent = `Not enough buying power: ${tooSmall.join(', ')} would round to 0 shares. Reduce the batch and try again.`; errEl.style.display = 'block'; renderBatchRows(); return; }
+      scaleNote = ` Buys were scaled to ${(factor * 100).toFixed(1)}% of the requested size to stay within buying power (${isMarketOpen() ? '0.5%' : '3%, market closed'} price cushion included).`;
+    }
+    renderBatchRows();
+  }
   const tif = 'day'; // always day — market open will fill
 
   let succeeded = 0, failed = 0;
@@ -4278,7 +4316,7 @@ async function submitBatch() {
   if (succeeded) {
     const rounded = toSubmit.filter(r => r.status === 'filled' && r.errorMsg).map(r => `${r.symbol} → ${Number(r.shares).toLocaleString()}`);
     resEl.textContent = `✓ ${succeeded} order${succeeded>1?'s':''} submitted successfully${failed ? `, ${failed} failed` : ''}.` +
-      (rounded.length ? ` Rounded to whole Alpaca shares: ${rounded.join(', ')}.` : '');
+      (rounded.length ? ` Rounded to whole Alpaca shares: ${rounded.join(', ')}.` : '') + scaleNote;
     resEl.style.display = 'block';
     await refresh();
     // Clear successful rows after a short delay
