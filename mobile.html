@@ -1107,7 +1107,7 @@ function portReturnOverLog(entries) {
 // from the exact same date. The true YTD baseline is the last log entry of the
 // PRIOR year (year-end close). If the account started this year, it's the first entry.
 function getYTDBaseline() {
-  const sorted = [...dailyLog].sort((a, b) => a.date.localeCompare(b.date));
+  const sorted = dailySeries();
   if (!sorted.length) return null;
   const jan1 = new Date(new Date().getFullYear(), 0, 1).toISOString().split('T')[0];
   // Last entry strictly before Jan 1 = prior-year close (the correct baseline)
@@ -1119,7 +1119,7 @@ function getYTDBaseline() {
 
 // Portfolio YTD using the correct baseline; also exposes the start date used
 function portfolioYTD() {
-  const sorted = [...dailyLog].sort((a, b) => a.date.localeCompare(b.date));
+  const sorted = dailySeries();
   if (!sorted.length) return { pct: null, startDate: null };
   const baseline = getYTDBaseline();
   if (!baseline) return { pct: null, startDate: null };
@@ -2042,7 +2042,7 @@ async function renderMobileRisk() {
 }
 
 async function renderReturnsAnalytics() {
-  const sorted = [...dailyLog].sort((a, b) => a.date.localeCompare(b.date));
+  const sorted = dailySeries();
   const today  = new Date().toISOString().split('T')[0];
 
   // Portfolio YTD + ITD from Alpaca's authoritative history (matches desktop)
@@ -2328,6 +2328,22 @@ function renderAnalytics() {
   };
   document.getElementById('movers-best').innerHTML  = sorted.slice(0, 4).map(moverCard).join('');
   document.getElementById('movers-worst').innerHTML = sorted.slice(-4).reverse().map(moverCard).join('');
+}
+
+
+// One entry per date for calculations. The log can hold several snapshots of
+// the same day (desktop 'auto', 'manual', and phone 'auto-mobile'); counting
+// them all would double-weight those days in Sharpe/vol/drawdown and charts.
+// Preference: manual > auto (desktop) > anything else (e.g. auto-mobile).
+const LOG_SOURCE_RANK = { manual: 3, auto: 2 };
+function dailySeries(log = dailyLog) {
+  const best = new Map();
+  for (const e of log || []) {
+    const cur = best.get(e.date);
+    const r = LOG_SOURCE_RANK[e.source] || 1, cr = cur ? (LOG_SOURCE_RANK[cur.source] || 1) : 0;
+    if (!cur || r > cr || (r === cr && (e.timestamp || '') > (cur.timestamp || ''))) best.set(e.date, e);
+  }
+  return [...best.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
 // ── GitHub backup (read-only here) ──
