@@ -270,8 +270,12 @@ html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(-
       <input id="inp-secret" class="setup-input" type="password" placeholder="••••••••••••••••••••••" autocomplete="off">
     </div>
     <div class="setup-field">
+      <label class="setup-label">Starting Balance (real Alpaca $) <span style="color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;font-size:9px">what this paper account was opened with — Alpaca default is $100,000. Blank = auto-detect on a fresh account</span></label>
+      <input id="inp-start-bal" class="setup-input" type="number" min="1" step="any" placeholder="e.g. 100000">
+    </div>
+    <div class="setup-field">
       <label class="setup-label">Display Multiplier <span style="color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0">(e.g. 50 = show $50M for $1M account)</span></label>
-      <input id="inp-multiplier" class="setup-input" type="number" min="1" max="1000" value="50" placeholder="50">
+      <input id="inp-multiplier" class="setup-input" type="number" min="1" max="1000" value="1" placeholder="1">
     </div>
     <div class="setup-field">
       <label class="setup-label">Max Leverage % <span style="color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0;font-size:9px">100 = cash only · 110 = 10% margin · 200 = full Alpaca margin</span></label>
@@ -279,14 +283,14 @@ html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(-
     </div>
 
     <div class="setup-section">GitHub Backup <span style="color:var(--dim);font-size:9px;font-weight:400;text-transform:none;letter-spacing:0">(optional — syncs trade ledger &amp; daily log to your repo)</span></div>
-    <div class="fb-optional">Leave blank to store locally only. To enable: go to <a href="https://github.com/settings/tokens/new" target="_blank" style="color:var(--blue);text-decoration:none">github.com/settings/tokens/new</a> → check <strong style="color:var(--text)">repo</strong> scope → generate → paste below.</div>
+    <div class="fb-optional">Leave blank to store locally only. To enable: go to <a href="https://github.com/settings/tokens/new" target="_blank" style="color:var(--blue);text-decoration:none">github.com/settings/tokens/new</a> → check <strong style="color:var(--text)">repo</strong> scope → generate → paste below. Use <strong style="color:var(--text)">your own repo</strong> — ideally a <strong style="color:var(--text)">private</strong> one, since a public repo makes your trades visible to anyone. Each portfolio gets its own file, so several portfolios can share one repo.</div>
     <div class="setup-field">
       <label class="setup-label">GitHub Personal Access Token</label>
       <input id="inp-gh-token" class="setup-input" type="password" placeholder="ghp_••••••••••••••••••••••••••••••••••••••" autocomplete="off">
     </div>
     <div class="setup-field">
       <label class="setup-label">GitHub Repo (owner/repo)</label>
-      <input id="inp-gh-repo" class="setup-input" type="text" placeholder="JCGandM/paper-trading" autocomplete="off" spellcheck="false">
+      <input id="inp-gh-repo" class="setup-input" type="text" placeholder="your-github-name/paperport-data" autocomplete="off" spellcheck="false">
     </div>
 
     <!-- STOCK SPLIT ADJUSTMENTS -->
@@ -326,7 +330,7 @@ html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(-
 
     <div id="setup-error"></div>
     <button class="btn-connect" id="connect-btn" onclick="saveKeys()">Connect to Alpaca Paper →</button>
-    <div class="setup-note">Keys stored locally in your browser only. Never transmitted except to Alpaca &amp; GitHub.</div>
+    <div class="setup-note">Alpaca keys are stored only in this browser and sent only to Alpaca — never to GitHub. Anyone using this browser profile can see every portfolio saved in it.</div>
   </div>
 </div>
 
@@ -635,6 +639,7 @@ html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(-
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <span style="font-size:9px;font-weight:700;letter-spacing:.15em;text-transform:uppercase;color:var(--green)">🔒 Independent Trade Ledger</span>
             <span style="font-size:10px;color:var(--dim)">localStorage + GitHub repo — survives Alpaca outages &amp; device switches</span>
+            <span style="font-size:10px;color:var(--dim)" id="gh-sync-status"></span>
             <span style="font-size:10px;color:var(--muted);margin-left:auto" id="ledger-count"></span>
             <button class="h-btn" onclick="syncLedgerFromAlpaca()">↻ Sync from Alpaca</button>
             <button class="h-btn" onclick="exportLedgerExcel()">⬇ Export Ledger</button>
@@ -973,8 +978,32 @@ let knownFilledIds = new Set();
 // Current portfolio ID: localStorage['pp_active_portfolio']
 // Per-portfolio data: localStorage['pp_{id}_daily_log'], localStorage['pp_{id}_trade_ledger']
 
-let portfolios = {};       // { id: { name, key, secret, multiplier, startingEquity } }
+let portfolios = {};       // { id: { name, key, secret, multiplier, startingEquity, acct } }
 let activePortId = null;   // currently active portfolio ID
+let portGen = 0;           // bumps on every portfolio switch; in-flight API results from an older gen are discarded
+
+class StalePortfolioError extends Error {
+  constructor() { super('Response belonged to a portfolio that is no longer active'); this.name = 'StalePortfolioError'; }
+}
+
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// Every per-portfolio localStorage key lives here, so delete/switch can't miss one.
+const PORT_LOCAL_KEYS = ['daily_log', 'trade_ledger', 'splits', 'pos_meta', 'inception', 'settings_ts'];
+
+// Wipe everything held in memory for the previous portfolio so nothing from
+// account A is ever rendered, snapshotted or synced under account B.
+function resetPortfolioState() {
+  portGen++;
+  positions = []; openOrders = []; closedOrders = []; account = {};
+  dailyLog = []; tradeLedger = []; knownFilledIds = new Set();
+  todayRealizedPL = 0; fullRefreshCount = 0; ghDataSha = null;
+  returnsCache = null; riskCache = null; sparkCache = null; realizedCache = null;
+  Object.keys(benchCache).forEach(k => delete benchCache[k]);
+  if (perfChart) { try { perfChart.destroy(); } catch {} perfChart = null; }
+}
 
 // Convenience getters for current portfolio config
 function portCfg() { return portfolios[activePortId] || {}; }
@@ -1002,7 +1031,7 @@ function genPortId() { return 'port_' + Date.now().toString(36); }
 function loadPortfolios() {
   try { portfolios = JSON.parse(localStorage.getItem('pp_portfolios') || '{}'); } catch { portfolios = {}; }
   GH_TOKEN = localStorage.getItem('pp_gh_token') || '';
-  GH_REPO  = localStorage.getItem('pp_gh_repo')  || 'JCGandM/paper-trading';
+  GH_REPO  = localStorage.getItem('pp_gh_repo')  || '';
   activePortId = localStorage.getItem('pp_active_portfolio') || null;
   // Legacy migration: if old single-portfolio keys exist, import them
   if (Object.keys(portfolios).length === 0) {
@@ -1019,13 +1048,15 @@ function loadPortfolios() {
 }
 
 function applyPortfolio(id) {
+  if (id !== activePortId) resetPortfolioState();
   activePortId = id;
   const cfg = portfolios[id];
   KEY            = cfg.key;
   SECRET         = cfg.secret;
   MULTIPLIER     = cfg.multiplier || 50;
   MAX_LEVERAGE   = cfg.maxLeverage || 100;
-  STARTING_EQUITY = cfg.startingEquity || (1000000 * MULTIPLIER);
+  STARTING_EQUITY = cfg.startingBalance ? cfg.startingBalance * MULTIPLIER
+                  : (cfg.startingEquity || (1000000 * MULTIPLIER));
   localStorage.setItem('pp_active_portfolio', id);
   loadSplitAdjustments();
   loadPositionMeta();
@@ -1049,7 +1080,7 @@ function renderPortDropdown() {
   list.innerHTML = Object.entries(portfolios).map(([id, p]) => `
     <div class="pd-item ${id === activePortId ? 'active' : ''}" onclick="switchPortfolio('${id}')">
       <span class="${id === activePortId ? 'pd-active-dot' : 'pd-inactive-dot'}"></span>
-      <span style="flex:1">${p.name}</span>
+      <span style="flex:1">${escHtml(p.name)}</span>
       <span style="color:var(--dim);font-size:9px">${p.multiplier || 50}×</span>
       ${Object.keys(portfolios).length > 1 ? `<span class="pd-delete" onclick="event.stopPropagation();deletePortfolio('${id}')">✕</span>` : ''}
     </div>
@@ -1070,6 +1101,8 @@ async function switchPortfolio(id) {
   if (id === activePortId) { togglePortDropdown(); return; }
   document.getElementById('port-dropdown').classList.remove('open');
   applyPortfolio(id);
+  renderPortDropdown();
+  await ensureAccountNumber();
   loadDailyLog();
   loadLedger();
   await pullDataFromGitHub();
@@ -1081,15 +1114,13 @@ async function switchPortfolio(id) {
 
 function deletePortfolio(id) {
   if (Object.keys(portfolios).length <= 1) { alert('You need at least one portfolio.'); return; }
-  if (!confirm(`Delete "${portfolios[id]?.name}"? All local data for this portfolio will be removed.`)) return;
+  if (!confirm(`Delete "${portfolios[id]?.name}"? All local data for this portfolio will be removed from this browser (your Alpaca account and any GitHub backup are untouched).`)) return;
   // Clear local data
-  localStorage.removeItem(`pp_${id}_daily_log`);
-  localStorage.removeItem(`pp_${id}_trade_ledger`);
+  PORT_LOCAL_KEYS.forEach(k => localStorage.removeItem(`pp_${id}_${k}`));
   delete portfolios[id];
   savePortfolioList();
-  // Switch to first remaining portfolio
-  const remaining = Object.keys(portfolios)[0];
-  switchPortfolio(remaining);
+  // Switch to first remaining portfolio (only needed if we deleted the active one)
+  if (id === activePortId) { activePortId = null; switchPortfolio(Object.keys(portfolios)[0]); }
   renderPortDropdown();
 }
 
@@ -1100,7 +1131,8 @@ function newPortfolio() {
   document.getElementById('inp-secret').value      = '';
   document.getElementById('inp-gh-token').value    = GH_TOKEN;
   document.getElementById('inp-gh-repo').value     = GH_REPO;
-  document.getElementById('inp-multiplier').value  = '50';
+  document.getElementById('inp-multiplier').value  = '1';
+  document.getElementById('inp-start-bal').value    = '';
   document.getElementById('inp-max-leverage').value = '100';
   document.getElementById('setup-title').textContent = 'Add Portfolio';
   document.getElementById('setup-error').style.display = 'none';
@@ -1112,41 +1144,80 @@ function newPortfolio() {
 // ── KEYS & SETUP (now portfolio-aware) ──
 function loadKeys() { loadPortfolios(); }  // unified entry point
 
-function saveKeys() {
+async function saveKeys() {
   const name   = document.getElementById('inp-port-name').value.trim() || 'My Portfolio';
   const k      = document.getElementById('inp-key').value.trim();
-  const s      = document.getElementById('inp-secret').value.trim();
+  const sec    = document.getElementById('inp-secret').value.trim();
   const ght    = document.getElementById('inp-gh-token').value.trim();
-  const ghr    = document.getElementById('inp-gh-repo').value.trim() || 'JCGandM/paper-trading';
-  const mult   = parseInt(document.getElementById('inp-multiplier').value) || 50;
+  const ghr    = document.getElementById('inp-gh-repo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\/+$/, '');
+  const mult   = parseInt(document.getElementById('inp-multiplier').value) || 1;
   const maxLev = parseInt(document.getElementById('inp-max-leverage').value) || 100;
+  const startIn = parseFloat(document.getElementById('inp-start-bal').value);
   const errEl  = document.getElementById('setup-error');
   const btn    = document.getElementById('connect-btn');
+  const fail   = msg => { errEl.textContent = msg; errEl.style.display = 'block'; btn.disabled = false; btn.textContent = 'Connect to Alpaca Paper →'; };
 
   errEl.style.display = 'none';
-  if (!k || !s) { errEl.textContent = 'API Key and Secret are required.'; errEl.style.display = 'block'; return; }
-
-  KEY = k; SECRET = s; GH_TOKEN = ght; GH_REPO = ghr; MULTIPLIER = mult; MAX_LEVERAGE = maxLev;
-  STARTING_EQUITY = 1000000 * mult;
+  if (!k || !sec) return fail('API Key and Secret are required.');
+  if (ght && !/^[\w.-]+\/[\w.-]+$/.test(ghr)) return fail('GitHub repo must look like owner/repo (use your own repo).');
   btn.disabled = true; btn.textContent = 'Connecting…';
 
-  tapi('/v2/account').then(acct => {
-    account = acct;
-    const id = activePortId && document.getElementById('setup-title').textContent === 'Settings' ? activePortId : genPortId();
-    portfolios[id] = { name, key: k, secret: s, multiplier: mult, maxLeverage: maxLev, startingEquity: 1000000 * mult };
-    activePortId = id;
-    GH_TOKEN = ght; GH_REPO = ghr;
-    savePortfolioList();
-    applyPortfolio(id);
-    document.getElementById('setup-overlay').style.display = 'none';
-    document.getElementById('app').classList.add('ready');
-    renderPortDropdown();
-    startApp();
-  }).catch(e => {
-    errEl.textContent = 'Connection failed: ' + e.message;
-    errEl.style.display = 'block';
-    btn.disabled = false; btn.textContent = 'Connect to Alpaca Paper →';
-  });
+  const isEdit = !!(activePortId && document.getElementById('setup-title').textContent === 'Settings');
+
+  // Test the NEW keys without touching the live portfolio's globals — the
+  // active portfolio keeps refreshing in the background while this form is open.
+  let acct;
+  try {
+    const r = await fetch(TAPI + '/v2/account', { headers: { 'APCA-API-KEY-ID': k, 'APCA-API-SECRET-KEY': sec } });
+    const txt = await r.text();
+    if (!r.ok) { let m = txt; try { m = JSON.parse(txt).message || txt; } catch {} throw new Error(m || ('HTTP ' + r.status)); }
+    acct = JSON.parse(txt);
+  } catch (e) { return fail('Connection failed: ' + e.message + ' — make sure these are PAPER trading keys.'); }
+
+  // One Alpaca paper account = one portfolio. Two entries on the same account
+  // would share positions and corrupt each other's logs.
+  const dup = Object.entries(portfolios).find(([pid, p]) =>
+    !(isEdit && pid === activePortId) && ((acct.account_number && p.acct === acct.account_number) || p.key === k));
+  if (dup) return fail(`These keys belong to an Alpaca account already connected here as "${dup[1].name}". Each portfolio needs its own Alpaca paper account (Alpaca lets you open up to 3, each with its own keys).`);
+
+  const id   = isEdit ? activePortId : genPortId();
+  const prev = portfolios[id] || {};
+  const sameAccount = prev.acct && prev.acct === acct.account_number;
+  if (isEdit && prev.acct && !sameAccount) {
+    if (!confirm(`These keys are for a DIFFERENT Alpaca account than "${prev.name}" used before. Its local daily log, ledger, splits and notes will be cleared so the two accounts don't get mixed. Continue? (To keep both, cancel and use "+ New Portfolio" instead.)`)) return fail('Cancelled — nothing was changed.');
+    PORT_LOCAL_KEYS.forEach(x => localStorage.removeItem(`pp_${id}_${x}`));
+    delete prev.inceptionDefault; delete prev.startingBalance; delete prev.startingEquity;
+  }
+
+  let startBal = startIn > 0 ? startIn : null;
+  if (!startBal && sameAccount) startBal = prev.startingBalance || (prev.startingEquity ? prev.startingEquity / (prev.multiplier || 50) : null);
+  if (!startBal) {
+    const flat = !parseFloat(acct.long_market_value || 0) && !parseFloat(acct.short_market_value || 0)
+              && Math.abs(parseFloat(acct.equity) - parseFloat(acct.last_equity || acct.equity)) < 0.01;
+    if (!flat) return fail('This account already has positions or P&L, so its starting balance can\'t be detected. Enter the balance it was opened with (Alpaca\'s default is $100,000).');
+    startBal = Math.round(parseFloat(acct.equity));
+  }
+
+  portfolios[id] = {
+    ...prev,
+    name, key: k, secret: sec, multiplier: mult, maxLeverage: maxLev,
+    startingBalance: startBal, startingEquity: startBal * mult,
+    acct: acct.account_number || prev.acct || null,
+  };
+  // New portfolios start their ITD/benchmark clock today (editable in Analytics).
+  // Older portfolios keep the legacy default so existing numbers don't move.
+  const accountChanged = isEdit && prev.acct && !sameAccount;
+  if (!prev.inceptionDefault && (!isEdit || accountChanged)) portfolios[id].inceptionDefault = today();
+  GH_TOKEN = ght; GH_REPO = ght ? ghr : '';
+  savePortfolioList();
+
+  activePortId = null;            // force a clean reset even when re-saving the active portfolio
+  applyPortfolio(id);
+  document.getElementById('setup-overlay').style.display = 'none';
+  document.getElementById('app').classList.add('ready');
+  btn.disabled = false; btn.textContent = 'Connect to Alpaca Paper →';
+  renderPortDropdown();
+  startApp();
 }
 
 function showSetup() {
@@ -1157,6 +1228,7 @@ function showSetup() {
   document.getElementById('inp-gh-token').value      = GH_TOKEN;
   document.getElementById('inp-gh-repo').value       = GH_REPO;
   document.getElementById('inp-multiplier').value    = cfg.multiplier || 50;
+  document.getElementById('inp-start-bal').value     = cfg.startingBalance || (cfg.startingEquity ? cfg.startingEquity / (cfg.multiplier || 50) : '');
   document.getElementById('inp-max-leverage').value  = cfg.maxLeverage || 100;
   document.getElementById('setup-title').textContent = 'Settings';
   document.getElementById('setup-error').style.display = 'none';
@@ -1175,8 +1247,14 @@ async function req(base, path, opts = {}) {
   // Content-Type on GET triggers CORS preflight that data.alpaca.markets blocks
   const headers = { 'APCA-API-KEY-ID': KEY, 'APCA-API-SECRET-KEY': SECRET, ...(opts.headers || {}) };
   if (method !== 'GET') headers['Content-Type'] = 'application/json';
+  // Remember which portfolio this request belongs to. If the user switches
+  // portfolios while it is in flight, the response must NOT be applied to the
+  // new portfolio (that is how one account's equity/fills leaked into another's
+  // daily log and ledger).
+  const gen = portGen;
   const r = await fetch(base + path, { ...opts, headers });
   const txt = await r.text();
+  if (gen !== portGen) throw new StalePortfolioError();
   if (!r.ok) { let m = txt; try { m = JSON.parse(txt).message || txt; } catch {} throw new Error(m); }
   return txt ? JSON.parse(txt) : null;
 }
@@ -1329,7 +1407,7 @@ async function refresh() {
     const mktLabel = isMarketOpen() ? '' : ' · mkt closed';
     document.getElementById('v-ts').textContent = new Date().toLocaleTimeString() + mktLabel;
     autoSnap();
-  } catch(e) { console.error('Refresh error:', e); }
+  } catch(e) { if (!(e instanceof StalePortfolioError)) console.error('Refresh error:', e); }
 }
 
 // ══════════════════════════════════════
@@ -2180,80 +2258,233 @@ function renderDailyLog() {
 function clearDailyLog() {
   if (!confirm('Clear all daily log entries?')) return;
   dailyLog = [];
+  ghForceOverwrite = true;
   saveDailyLog();
   renderDailyLog();
 }
 
 // ══════════════════════════════════════
-// GITHUB STORAGE ENGINE
-// All data lives in paperport-data.json in your repo.
-// One file, one source of truth, full version history.
+// GITHUB STORAGE ENGINE (v2 — multi-user / multi-portfolio safe)
+//
+// Each portfolio syncs to its OWN file:  paperport-data/acct_<ALPACA_ACCOUNT_NUMBER>.json
+//  • Keyed by the Alpaca account number, so the same paper account maps to the
+//    same file on every device and browser (the old random per-browser ID did not).
+//  • One file per portfolio means two portfolios / users never overwrite each
+//    other, and no single file grows past GitHub's 1 MB contents-API limit.
+//  • Writes are debounced, serialized, MERGED with what is already in the repo,
+//    and retried on SHA conflicts, so two devices syncing at once don't lose data.
+//  • API keys are never written to GitHub.
+// The pre-v2 shared file (paperport-data.json) is still READ as a fallback so
+// existing history migrates automatically on first sync.
 // ══════════════════════════════════════
-const GH_DATA_PATH = 'paperport-data.json';
+const GH_LEGACY_PATH = 'paperport-data.json';
+const GH_DATA_DIR    = 'paperport-data';
+let ghForceOverwrite = false;   // set by "Clear" actions so cleared data isn't merged back in
+let ghPending = null, ghPushTimer = null, ghPushChain = Promise.resolve();
 
-async function ghRequest(method, path, body) {
-  if (!GH_TOKEN || !GH_REPO) return null;
-  try {
-    const r = await fetch(`https://api.github.com/repos/${GH_REPO}/contents/${path}`, {
-      method,
-      headers: {
-        'Authorization': `token ${GH_TOKEN}`,
-        'Accept': 'application/vnd.github.v3+json',
-        'Content-Type': 'application/json'
-      },
-      body: body ? JSON.stringify(body) : undefined
-    });
-    if (!r.ok) { console.warn('GitHub API error:', r.status, await r.text()); return null; }
-    return await r.json();
-  } catch(e) { console.warn('GitHub request failed:', e.message); return null; }
+function portSyncKey(cfg = portCfg(), id = activePortId) {
+  return cfg.acct ? 'acct_' + String(cfg.acct).replace(/[^A-Za-z0-9_-]/g, '') : id;
+}
+function ghPathFor(key) { return `${GH_DATA_DIR}/${key}.json`; }
+
+function setSyncStatus(state, msg) {
+  const el = document.getElementById('gh-sync-status');
+  if (!el) return;
+  if (!GH_TOKEN || !GH_REPO) { el.textContent = 'GitHub backup off — local only'; el.style.color = 'var(--dim)'; return; }
+  const color = state === 'ok' ? 'var(--green)' : state === 'error' ? 'var(--red)' : 'var(--dim)';
+  el.style.color = color;
+  el.textContent = msg || (state === 'ok' ? `GitHub ✓ ${new Date().toLocaleTimeString()}` : 'GitHub syncing…');
+  el.title = `${GH_REPO}/${ghPathFor(portSyncKey())}`;
 }
 
-async function pushDataToGitHub() {
-  if (!GH_TOKEN || !GH_REPO || !activePortId) return;
-  // Read current file first to preserve other portfolios' data
-  let existing = {};
-  const cur = await ghRequest('GET', GH_DATA_PATH);
-  if (cur?.content) {
-    try { existing = JSON.parse(decodeURIComponent(escape(atob(cur.content.replace(/\n/g,'')))) ); ghDataSha = cur.sha; } catch {}
+function b64DecodeUtf8(b64) { return decodeURIComponent(escape(atob(b64.replace(/\n/g, '')))); }
+function b64EncodeUtf8(str) { return btoa(unescape(encodeURIComponent(str))); }
+
+// Low-level call that reports status codes (404 / 409 matter here).
+async function ghFetch(method, path, body, raw = false) {
+  if (!GH_TOKEN || !GH_REPO) return { status: 0 };
+  const r = await fetch(`https://api.github.com/repos/${GH_REPO}/contents/${path}`, {
+    method,
+    headers: {
+      'Authorization': `token ${GH_TOKEN}`,
+      'Accept': raw ? 'application/vnd.github.raw' : 'application/vnd.github.v3+json',
+      ...(body ? { 'Content-Type': 'application/json' } : {})
+    },
+    body: body ? JSON.stringify(body) : undefined,
+    cache: 'no-store'
+  });
+  const text = await r.text();
+  let json = null; if (!raw) { try { json = JSON.parse(text); } catch {} }
+  return { status: r.status, ok: r.ok, json, text };
+}
+
+// Kept for any older callers.
+async function ghRequest(method, path, body) {
+  try { const r = await ghFetch(method, path, body); return r.ok ? r.json : null; }
+  catch (e) { console.warn('GitHub request failed:', e.message); return null; }
+}
+
+// Read a JSON file → { data, sha } ; data = null when the file doesn't exist.
+async function ghReadJson(path) {
+  const meta = await ghFetch('GET', path);
+  if (meta.status === 404) return { data: null, sha: null };
+  if (!meta.ok) throw new Error(`GitHub ${meta.status}: ${(meta.json && meta.json.message) || 'read failed'}`);
+  let txt = meta.json.content ? b64DecodeUtf8(meta.json.content) : '';
+  if (!txt && meta.json.size > 0) {           // > 1 MB: contents API omits the body
+    const rawRes = await ghFetch('GET', path, null, true);
+    if (!rawRes.ok) throw new Error(`GitHub ${rawRes.status}: raw read failed`);
+    txt = rawRes.text;
   }
-  if (!existing.portfolios) existing.portfolios = {};
-  existing.portfolios[activePortId] = {
-    name:            portCfg().name,
-    trade_ledger:    tradeLedger,
-    daily_log:       dailyLog,
-    last_updated:    new Date().toISOString(),
-    multiplier:      MULTIPLIER,
-    starting_equity: STARTING_EQUITY
+  return { data: txt ? JSON.parse(txt) : null, sha: meta.json.sha };
+}
+
+// ── merge helpers (union, never drop entries) ──
+function mergeLedger(primary, secondary) {
+  const m = new Map();
+  [...(primary || []), ...(secondary || [])].forEach(t => {
+    const k = t.alpaca_order_id || t.id; if (k && !m.has(k)) m.set(k, t);
+  });
+  return [...m.values()];
+}
+function mergeDailyLog(a, b) {
+  const m = new Map();
+  [...(a || []), ...(b || [])].forEach(e => {
+    const k = e.date + '|' + (e.source || '');
+    const cur = m.get(k);
+    if (!cur || (e.timestamp || '') > (cur.timestamp || '')) m.set(k, e);
+  });
+  return [...m.values()].sort((x, y) => y.date.localeCompare(x.date));
+}
+function getSettingsTs() { return parseInt(localStorage.getItem(`pp_${activePortId}_settings_ts`) || '0', 10); }
+function touchSettingsTs() { localStorage.setItem(`pp_${activePortId}_settings_ts`, String(Date.now())); }
+
+function buildSyncRecord() {
+  const cfg = portCfg();
+  return {
+    version:          2,
+    name:             cfg.name,
+    account_number:   cfg.acct || null,
+    multiplier:       MULTIPLIER,
+    starting_balance: cfg.startingBalance || (STARTING_EQUITY / MULTIPLIER),
+    starting_equity:  STARTING_EQUITY,
+    inception:        localStorage.getItem(`pp_${activePortId}_inception`) || cfg.inceptionDefault || null,
+    trade_ledger:     tradeLedger,
+    daily_log:        dailyLog,
+    splits:           splitAdjustments,
+    pos_meta:         positionMetaStore,
+    settings_updated: getSettingsTs(),
+    last_updated:     new Date().toISOString()
   };
-  const content = btoa(unescape(encodeURIComponent(JSON.stringify(existing, null, 2))));
-  const body = {
-    message: `PaperPort sync — ${portCfg().name || activePortId} — ${new Date().toISOString().split('T')[0]}`,
-    content,
-    ...(ghDataSha ? { sha: ghDataSha } : {})
+}
+
+// Splits + position notes: newest edit wins; if neither side has a timestamp, union them.
+function mergeSettings(local, remote) {
+  const lt = local.settings_updated || 0, rt = remote.settings_updated || 0;
+  if (lt > rt) return { splits: local.splits || [], pos_meta: local.pos_meta || {} };
+  if (rt > lt) return { splits: remote.splits || [], pos_meta: remote.pos_meta || {} };
+  const sm = new Map();
+  [...(local.splits || []), ...(remote.splits || [])].forEach(x => { const k = x.symbol + '|' + x.date; if (!sm.has(k)) sm.set(k, x); });
+  return { splits: [...sm.values()], pos_meta: { ...(remote.pos_meta || {}), ...(local.pos_meta || {}) } };
+}
+
+function mergeRecords(remote, local) {
+  if (!remote) return local;
+  return {
+    ...local,
+    ...mergeSettings(local, remote),
+    inception:        local.inception || remote.inception || null,
+    trade_ledger:     mergeLedger(local.trade_ledger, remote.trade_ledger),
+    daily_log:        mergeDailyLog(local.daily_log, remote.daily_log),
+    settings_updated: Math.max(local.settings_updated || 0, remote.settings_updated || 0),
   };
-  const result = await ghRequest('PUT', GH_DATA_PATH, body);
-  if (result?.content?.sha) ghDataSha = result.content.sha;
+}
+
+// Find this portfolio's record in the pre-v2 shared file.
+function findLegacyRecord(all, legacyId, acct) {
+  const ports = (all && all.portfolios) || {};
+  if (legacyId && ports[legacyId]) return ports[legacyId];
+  if (acct) return Object.values(ports).find(p => p && p.account_number === acct) || null;
+  return null;
+}
+
+// Debounced + serialized push. Snapshots the record NOW so a later portfolio
+// switch can't change what gets written or where.
+function pushDataToGitHub() {
+  if (!GH_TOKEN || !GH_REPO || !activePortId) { setSyncStatus(); return; }
+  const snap = { key: portSyncKey(), record: buildSyncRecord(), overwrite: ghForceOverwrite };
+  ghForceOverwrite = false;
+  if (ghPending && ghPending.key !== snap.key) flushGhPush();       // never drop another portfolio's pending write
+  else if (ghPending && ghPending.overwrite) snap.overwrite = true; // keep a pending "clear"
+  ghPending = snap;
+  clearTimeout(ghPushTimer);
+  ghPushTimer = setTimeout(flushGhPush, 1500);
+  setSyncStatus('pending');
+}
+
+function flushGhPush() {
+  clearTimeout(ghPushTimer);
+  const snap = ghPending; ghPending = null;
+  if (!snap) return ghPushChain;
+  ghPushChain = ghPushChain
+    .then(() => writeSyncRecord(snap))
+    .catch(e => { console.warn('GitHub sync failed:', e.message); setSyncStatus('error', 'GitHub sync failed — ' + e.message); });
+  return ghPushChain;
+}
+window.addEventListener('pagehide', () => { if (ghPending) flushGhPush(); });
+
+async function writeSyncRecord(snap) {
+  const path = ghPathFor(snap.key);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { data: remote, sha } = await ghReadJson(path);
+    const record = snap.overwrite ? snap.record : mergeRecords(remote, snap.record);
+    const res = await ghFetch('PUT', path, {
+      message: `PaperPort sync — ${snap.record.name || snap.key} — ${new Date().toISOString().split('T')[0]}`,
+      content: b64EncodeUtf8(JSON.stringify(record)),
+      ...(sha ? { sha } : {})
+    });
+    if (res.ok) { setSyncStatus('ok'); return; }
+    if (res.status === 409 || res.status === 422) { await new Promise(r => setTimeout(r, 400 * (attempt + 1))); continue; } // someone else wrote first → re-read, re-merge
+    if (res.status === 401) throw new Error('GitHub token is invalid or expired');
+    if (res.status === 403 || res.status === 404) throw new Error(`token can't write to ${GH_REPO} (needs "repo"/contents:write access)`);
+    throw new Error(`GitHub ${res.status}: ${(res.json && res.json.message) || 'write failed'}`);
+  }
+  throw new Error('kept conflicting with another device — will retry on next change');
 }
 
 async function pullDataFromGitHub() {
-  if (!GH_TOKEN || !GH_REPO || !activePortId) return;
-  const result = await ghRequest('GET', GH_DATA_PATH);
-  if (!result?.content) return;
+  if (!GH_TOKEN || !GH_REPO || !activePortId) { setSyncStatus(); return; }
+  const gen = portGen, id = activePortId, cfg = portCfg();
   try {
-    ghDataSha = result.sha;
-    const all = JSON.parse(decodeURIComponent(escape(atob(result.content.replace(/\n/g,'')))));
-    const portData = all?.portfolios?.[activePortId];
-    if (!portData) return;
-    if (portData.trade_ledger && portData.trade_ledger.length > tradeLedger.length) {
-      tradeLedger    = portData.trade_ledger;
-      knownFilledIds = new Set(tradeLedger.map(t => t.alpaca_order_id).filter(Boolean));
-      localStorage.setItem(`pp_${activePortId}_trade_ledger`, JSON.stringify(tradeLedger));
+    let { data: rec } = await ghReadJson(ghPathFor(portSyncKey(cfg, id)));
+    if (!rec) {
+      // Not migrated yet → look in the old shared file
+      const { data: legacy } = await ghReadJson(GH_LEGACY_PATH);
+      rec = findLegacyRecord(legacy, id, cfg.acct);
     }
-    if (portData.daily_log && portData.daily_log.length > dailyLog.length) {
-      dailyLog = portData.daily_log;
-      localStorage.setItem(`pp_${activePortId}_daily_log`, JSON.stringify(dailyLog));
+    if (gen !== portGen) return;               // user switched portfolios meanwhile
+    if (!rec) { setSyncStatus('ok', 'GitHub ✓ (no backup yet for this portfolio)'); return; }
+
+    tradeLedger    = mergeLedger(tradeLedger, rec.trade_ledger);
+    knownFilledIds = new Set(tradeLedger.map(t => t.alpaca_order_id).filter(Boolean));
+    dailyLog       = mergeDailyLog(dailyLog, rec.daily_log);
+    localStorage.setItem(`pp_${id}_trade_ledger`, JSON.stringify(tradeLedger));
+    localStorage.setItem(`pp_${id}_daily_log`,    JSON.stringify(dailyLog));
+
+    if (rec.inception && !localStorage.getItem(`pp_${id}_inception`))
+      localStorage.setItem(`pp_${id}_inception`, rec.inception);
+
+    if (rec.splits || rec.pos_meta) {
+      const m = mergeSettings({ splits: splitAdjustments, pos_meta: positionMetaStore, settings_updated: getSettingsTs() }, rec);
+      splitAdjustments = m.splits; positionMetaStore = m.pos_meta;
+      localStorage.setItem(`pp_${id}_splits`,   JSON.stringify(splitAdjustments));
+      localStorage.setItem(`pp_${id}_pos_meta`, JSON.stringify(positionMetaStore));
+      if ((rec.settings_updated || 0) > getSettingsTs()) localStorage.setItem(`pp_${id}_settings_ts`, String(rec.settings_updated));
     }
-  } catch(e) { console.warn('GitHub data parse failed:', e.message); }
+    setSyncStatus('ok');
+  } catch (e) {
+    console.warn('GitHub pull failed:', e.message);
+    if (gen === portGen) setSyncStatus('error', 'GitHub read failed — ' + e.message);
+  }
 }
 
 function pushLedgerToGitHub() { pushDataToGitHub(); }
@@ -2346,6 +2577,7 @@ async function syncLedgerFromAlpaca() {
 function clearLedger() {
   if (!confirm('Clear the entire trade ledger? This cannot be undone.')) return;
   tradeLedger = []; knownFilledIds = new Set();
+  ghForceOverwrite = true;
   saveLedger(); renderLedger();
 }
 
@@ -2458,15 +2690,16 @@ const DEFAULT_INCEPTION = '2026-05-01';
 
 function getInceptionDate() {
   try {
-    const v = localStorage.getItem(`pp_${activePortId}_inception`);
+    const v = localStorage.getItem(`pp_${activePortId}_inception`) || portCfg().inceptionDefault;
     if (v && /^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
   } catch {}
-  return DEFAULT_INCEPTION;
+  return DEFAULT_INCEPTION;   // only for portfolios created before per-portfolio inception existed
 }
 
 function setInceptionDate(d) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) { alert('Use YYYY-MM-DD'); return; }
   localStorage.setItem(`pp_${activePortId}_inception`, d);
+  pushDataToGitHub();
   Object.keys(benchCache).forEach(k => delete benchCache[k]);  // clear stale anchors
   returnsCache = null;
   riskCache    = null;   // vol/correlation window is clamped to inception too
@@ -4426,6 +4659,7 @@ function loadSplitAdjustments() {
 
 function saveSplitAdjustments() {
   localStorage.setItem(`pp_${activePortId}_splits`, JSON.stringify(splitAdjustments));
+  touchSettingsTs(); pushDataToGitHub();
 }
 
 // ── WHAT ALPACA ACTUALLY DOES WRONG AFTER A SPLIT ──
@@ -4809,6 +5043,7 @@ function loadPositionMeta() {
 
 function savePositionMeta() {
   localStorage.setItem(`pp_${activePortId}_pos_meta`, JSON.stringify(positionMetaStore));
+  touchSettingsTs(); pushDataToGitHub();
 }
 
 function getPosMeta(symbol) {
@@ -5067,8 +5302,18 @@ function renderCompliance() {
 // ══════════════════════════════════════
 // STARTUP — bulletproof IIFE boot
 // ══════════════════════════════════════
+async function ensureAccountNumber() {
+  const cfg = portCfg();
+  if (cfg.acct || !KEY) return;
+  try {
+    const a = await tapi('/v2/account');
+    if (a && a.account_number && portfolios[activePortId]) { portfolios[activePortId].acct = a.account_number; savePortfolioList(); }
+  } catch {}
+}
+
 async function startApp() {
   renderPortDropdown();
+  await ensureAccountNumber();
   loadDailyLog();
   loadLedger();
   loadSplitAdjustments();
@@ -5085,7 +5330,7 @@ async function startApp() {
 
   let activeId = localStorage.getItem('pp_active_portfolio') || null;
   const ghToken = localStorage.getItem('pp_gh_token') || '';
-  const ghRepo  = localStorage.getItem('pp_gh_repo')  || 'JCGandM/paper-trading';
+  const ghRepo  = localStorage.getItem('pp_gh_repo')  || '';
 
   // Auto-migrate legacy single-portfolio keys (pp_key / pp_sec → portfolio system)
   if (Object.keys(ports).length === 0) {
@@ -5114,7 +5359,8 @@ async function startApp() {
     SECRET        = cfg.secret;
     MULTIPLIER    = cfg.multiplier || 50;
     MAX_LEVERAGE  = cfg.maxLeverage || 100;
-    STARTING_EQUITY = cfg.startingEquity || (1000000 * MULTIPLIER);
+    STARTING_EQUITY = cfg.startingBalance ? cfg.startingBalance * MULTIPLIER
+                    : (cfg.startingEquity || (1000000 * MULTIPLIER));
     GH_TOKEN      = ghToken;
     GH_REPO       = ghRepo;
 
@@ -5125,7 +5371,7 @@ async function startApp() {
   } else {
     // No credentials found — show setup, pre-fill GitHub fields if available
     document.getElementById('inp-gh-token').value = ghToken;
-    document.getElementById('inp-gh-repo').value  = ghRepo || 'JCGandM/paper-trading';
+    document.getElementById('inp-gh-repo').value  = ghRepo;
   }
 })();
 

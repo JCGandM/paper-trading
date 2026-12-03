@@ -777,6 +777,7 @@
   <div id="top-bar">
     <div class="logo">◈ PaperPort</div>
     <span id="port-name">Loading…</span>
+    <select id="port-select" onchange="switchMobilePortfolio(this.value)" style="display:none;max-width:150px;background:var(--card,#111);color:var(--text,#eee);border:1px solid var(--border,#333);border-radius:6px;font-size:11px;padding:4px 6px;margin-right:6px"></select>
     <button id="refresh-btn" onclick="refresh()" title="Refresh">↻</button>
   </div>
 
@@ -1024,6 +1025,8 @@ let KEY = '', SECRET = '', MULTIPLIER = 50, MAX_LEVERAGE = 100;
 let PORTFOLIO_NAME = '';
 let splitAdjustments = [];
 let ACTIVE_ID = '';
+let INCEPTION_DEFAULT = '';
+let ALL_PORTFOLIOS = {};
 let dailyLog = [];
 
 const TRADING_BASE = 'https://paper-api.alpaca.markets';
@@ -1031,10 +1034,14 @@ const DATA_BASE    = 'https://data.alpaca.markets';
 
 function loadConfig() {
   try {
-    const activeId   = localStorage.getItem('pp_active_portfolio');
     const portfolios = JSON.parse(localStorage.getItem('pp_portfolios') || '{}');
+    let activeId     = localStorage.getItem('pp_active_portfolio');
+    // Active one missing/deleted → fall back to the first usable portfolio
+    if (!portfolios[activeId]) activeId = Object.keys(portfolios).find(id => portfolios[id] && portfolios[id].key) || null;
     const cfg        = portfolios[activeId];
     if (!cfg || !cfg.key || !cfg.secret) return false;
+    ALL_PORTFOLIOS    = portfolios;
+    INCEPTION_DEFAULT = cfg.inceptionDefault || '';
 
     ACTIVE_ID      = activeId;
     KEY            = cfg.key;
@@ -1082,7 +1089,7 @@ const TODAY_ISO = () => new Date().toISOString().split('T')[0];
 
 function getInceptionDate() {
   try {
-    const v = localStorage.getItem(`pp_${ACTIVE_ID}_inception`);
+    const v = localStorage.getItem(`pp_${ACTIVE_ID}_inception`) || INCEPTION_DEFAULT;
     if (v && /^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
   } catch {}
   return DEFAULT_INCEPTION;
@@ -2321,6 +2328,29 @@ function renderAnalytics() {
   document.getElementById('movers-worst').innerHTML = sorted.slice(-4).reverse().map(moverCard).join('');
 }
 
+// ── Portfolio switcher (shares the desktop's portfolio list in this browser) ──
+function renderPortSelect() {
+  const sel = document.getElementById('port-select');
+  const ids = Object.keys(ALL_PORTFOLIOS).filter(id => ALL_PORTFOLIOS[id] && ALL_PORTFOLIOS[id].key);
+  if (!sel || ids.length < 2) return;
+  sel.innerHTML = '';
+  ids.forEach(id => {
+    const o = document.createElement('option');
+    o.value = id; o.textContent = ALL_PORTFOLIOS[id].name || 'Portfolio';
+    if (id === ACTIVE_ID) o.selected = true;
+    sel.appendChild(o);
+  });
+  sel.style.display = '';
+  const nameEl = document.getElementById('port-name');
+  if (nameEl) nameEl.style.display = 'none';
+}
+
+function switchMobilePortfolio(id) {
+  if (!id || id === ACTIVE_ID) return;
+  localStorage.setItem('pp_active_portfolio', id);
+  location.reload();   // clean slate: no positions/caches from the previous account
+}
+
 // ── Boot ─────────────────────────────────────────────────
 (function boot() {
   let ok = false;
@@ -2337,6 +2367,7 @@ function renderAnalytics() {
   }
 
   setText('port-name', PORTFOLIO_NAME);
+  renderPortSelect();
 
   // Initial load
   refresh();
