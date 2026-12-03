@@ -779,13 +779,15 @@
     <span id="port-name">Loading…</span>
     <select id="port-select" onchange="switchMobilePortfolio(this.value)" style="display:none;max-width:150px;background:var(--card,#111);color:var(--text,#eee);border:1px solid var(--border,#333);border-radius:6px;font-size:11px;padding:4px 6px;margin-right:6px"></select>
     <button id="refresh-btn" onclick="refresh()" title="Refresh">↻</button>
+    <a href="index.html?from=mobile#settings" id="settings-btn" title="Settings" aria-label="Settings"
+       style="margin-left:6px;display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:34px;border:1px solid var(--border);border-radius:6px;color:var(--muted);text-decoration:none;font-size:16px">⚙</a>
   </div>
 
   <!-- Setup screen (shown when no keys found) -->
   <div id="setup-screen">
     <h2>No Portfolio Found</h2>
-    <p>Open the desktop platform first and connect your Alpaca keys. This mobile view shares the same account.</p>
-    <a href="index.html"><button class="btn-primary">Go to Desktop Platform</button></a>
+    <p>Connect your Alpaca paper keys once in this browser (and optionally your GitHub backup). You'll come straight back here.</p>
+    <a href="index.html?from=mobile"><button class="btn-primary">Set up a portfolio</button></a>
   </div>
 
   <!-- Main content -->
@@ -2328,6 +2330,44 @@ function renderAnalytics() {
   document.getElementById('movers-worst').innerHTML = sorted.slice(-4).reverse().map(moverCard).join('');
 }
 
+// ── GitHub backup (read-only here) ──
+// The full site writes backups; the mobile view reads them so a phone shows the
+// same daily history (YTD/ITD) as your computer, not just what this phone saw.
+async function pullBackup() {
+  try {
+    const token = localStorage.getItem('pp_gh_token') || '';
+    const repo  = localStorage.getItem('pp_gh_repo')  || '';
+    const cfg   = ALL_PORTFOLIOS[ACTIVE_ID] || {};
+    if (!token || !repo || !cfg.acct) return false;
+    const key  = 'acct_' + String(cfg.acct).replace(/[^A-Za-z0-9_-]/g, '');
+    const url  = `https://api.github.com/repos/${repo}/contents/paperport-data/${key}.json`;
+    const r = await fetch(url, { headers: { 'Authorization': `token ${token}`, 'Accept': 'application/vnd.github.raw' }, cache: 'no-store' });
+    if (!r.ok) return false;
+    const rec = await r.json();
+    let changed = false;
+
+    // Daily log: union by date+source, newest snapshot wins
+    const m = new Map();
+    [...dailyLog, ...(rec.daily_log || [])].forEach(e => {
+      const k = e.date + '|' + (e.source || ''), cur = m.get(k);
+      if (!cur || (e.timestamp || '') > (cur.timestamp || '')) m.set(k, e);
+    });
+    const merged = [...m.values()].sort((a, b) => b.date.localeCompare(a.date));
+    if (merged.length !== dailyLog.length) changed = true;
+    dailyLog = merged;
+    localStorage.setItem(`pp_${ACTIVE_ID}_daily_log`, JSON.stringify(dailyLog));
+
+    if (!splitAdjustments.length && Array.isArray(rec.splits) && rec.splits.length) {
+      splitAdjustments = rec.splits; changed = true;
+      localStorage.setItem(`pp_${ACTIVE_ID}_splits`, JSON.stringify(rec.splits));
+    }
+    if (rec.inception && !localStorage.getItem(`pp_${ACTIVE_ID}_inception`)) {
+      localStorage.setItem(`pp_${ACTIVE_ID}_inception`, rec.inception); changed = true;
+    }
+    return changed;
+  } catch { return false; }
+}
+
 // ── Portfolio switcher (shares the desktop's portfolio list in this browser) ──
 function renderPortSelect() {
   const sel = document.getElementById('port-select');
@@ -2369,8 +2409,9 @@ function switchMobilePortfolio(id) {
   setText('port-name', PORTFOLIO_NAME);
   renderPortSelect();
 
-  // Initial load
+  // Initial load, then fold in history from the GitHub backup (if this browser has a token)
   refresh();
+  pullBackup().then(changed => { if (changed) refresh(); });
 
   // Auto-refresh every 30 seconds
   refreshTimer = setInterval(refresh, 30000);
