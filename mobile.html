@@ -1888,7 +1888,7 @@ async function mobilePortfolioReturn(period) {
     // a derived date is one day late and would mis-anchor the benchmarks.
     const startDate = (period === 'YTD') ? ytdStartDate() : getInceptionDate();
     // For display, convert a timestamp to its true trading date (back off 1s).
-    const endDate = new Date(pts[pts.length-1].t * 1000 - 1000).toISOString().split('T')[0];
+    const endDate = etDate(new Date(pts[pts.length-1].t * 1000 - 1000));
     return { pct, startDate, endDate };
   } catch {
     return { pct: null, startDate: null };

@@ -2902,11 +2902,12 @@ function historyUrl(period, tf) {
 // ──────────────────────────────────────────────────────────────────────────
 
 // Convert an Alpaca portfolio-history timestamp to its TRUE trading date.
-// Daily points are stamped at 8pm ET (= 00:00 UTC the next day), so naively
-// calling toISOString() yields tomorrow's date. Backing off one second fixes
-// both that convention and same-day close stamps.
+// Daily points are stamped at 8pm New York time, which is 00:00 UTC in summer
+// but 01:00 UTC in winter. Taking the UTC date (the old code) mislabelled every
+// close from November on as the NEXT day, colliding and dropping points. Use
+// the New York date, backed off one second for stamps exactly at midnight.
 function tsTradingDate(ts) {
-  return new Date(ts * 1000 - 1000).toISOString().split('T')[0];
+  return etDate(new Date(ts * 1000 - 1000));
 }
 
 // ── Shares outstanding, for Market Cap = shares x live price ────────────
@@ -2970,7 +2971,7 @@ async function applySplitCorrectionsToEquitySeries(timestamps, rawEquities, time
     const fallbackPrice = parseFloat(pos.current_price); // use today's price if bar missing
 
     for (let i = 0; i < timestamps.length; i++) {
-      const date = new Date(timestamps[i] * 1000).toISOString().split('T')[0];
+      const date = tsTradingDate(timestamps[i]);
       if (date < splitDate) continue;  // before split — Alpaca's data is correct here
       const price = (priceMap && priceMap[date]) ? priceMap[date] : fallbackPrice;
       corrected[i] = (corrected[i] || 0) + missingQty * price;
