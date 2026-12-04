@@ -1309,7 +1309,33 @@ function dailySeries(log = dailyLog) {
     if (!cur || score > cur._score || (score === cur._score && (e.timestamp || '') > (cur.timestamp || '')))
       best.set(d, { ...e, date: d, _score: score });
   }
-  return [...best.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return fillDerivedLogFields([...best.values()].sort((a, b) => a.date.localeCompare(b.date)));
+}
+
+// Older phone snapshots ('auto-mobile') only stored value, cash and invested.
+// Work out the missing figures from equity: total return vs. the starting
+// value, and day P&L vs. the previous trading day's snapshot (only when that
+// snapshot is from the day before, so a gap isn't counted as one day's move).
+function fillDerivedLogFields(rows) {
+  const start = (typeof STARTING_EQUITY !== 'undefined' && STARTING_EQUITY) || 0;
+  const num = v => (v == null || v === '' || isNaN(+v)) ? null : +v;
+  return rows.map((e, i) => {
+    const out = { ...e };
+    const eq = num(e.equity);
+    if (num(out.total_return) == null && eq != null && start) {
+      out.total_return = eq - start;
+      out.total_return_pct = (eq - start) / start * 100;
+    }
+    if (num(out.day_pl) == null && eq != null && i > 0) {
+      const prev = rows[i - 1], prevEq = num(prev.equity);
+      const gapDays = (new Date(e.date + 'T12:00:00Z') - new Date(prev.date + 'T12:00:00Z')) / 86400000;
+      if (prevEq && gapDays <= 4) {            // next trading day (covers weekends/holidays)
+        out.day_pl = eq - prevEq;
+        out.day_pl_pct = (eq - prevEq) / prevEq * 100;
+      }
+    }
+    return out;
+  });
 }
 
 
@@ -3522,6 +3548,10 @@ async function exportExcel() {
     const col = v >= 0 ? C.green : C.red;
     return s(v / 100, { font: { color: { rgb: col } }, alignment: { horizontal: 'right' } }, '0.00%');
   }
+  // Same, but a blank value shows as "—" instead of crashing the export
+  const isNum = v => v != null && v !== '' && isFinite(+v);
+  function optPl(v)  { return isNum(v) ? plCell(+(+v).toFixed(2))    : tx('—'); }
+  function optPct(v) { return isNum(v) ? plPctCell(+(+v).toFixed(4)) : tx('—'); }
   function dateCell(iso) {
     const serial = isoToDateSerial(iso);
     if (!serial) return tx('—');
@@ -3835,13 +3865,13 @@ async function exportExcel() {
       curr(e.equity),
       curr(e.cash),
       curr(e.invested),
-      plCell(parseFloat(e.day_pl.toFixed(2))),
-      plPctCell(parseFloat(e.day_pl_pct.toFixed(4))),
-      plCell(parseFloat(e.total_return.toFixed(2))),
-      plPctCell(parseFloat(e.total_return_pct.toFixed(4))),
+      optPl(e.day_pl),
+      optPct(e.day_pl_pct),
+      optPl(e.total_return),
+      optPct(e.total_return_pct),
       num(e.positions),
       tx(e.source),
-      plPctCell(parseFloat(e.day_pl_pct.toFixed(4))), // Daily Return = same as Day P&L %
+      optPct(e.day_pl_pct), // Daily Return = same as Day P&L %
     ]),
   ];
   appendSheet(dlRows, 'Daily Log', [11,16,14,14,13,11,16,14,14,10,12]);
@@ -3929,10 +3959,10 @@ async function exportExcel() {
     ...sortedLog.map(e => [
       dateCell(e.date + 'T00:00:00'),
       curr(e.equity),
-      plCell(parseFloat(e.day_pl.toFixed(2))),
-      plPctCell(parseFloat(e.day_pl_pct.toFixed(4))),
-      plCell(parseFloat(e.total_return.toFixed(2))),
-      plPctCell(parseFloat(e.total_return_pct.toFixed(4))),
+      optPl(e.day_pl),
+      optPct(e.day_pl_pct),
+      optPl(e.total_return),
+      optPct(e.total_return_pct),
     ]),
     [],
     [],

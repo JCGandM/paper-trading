@@ -1023,7 +1023,7 @@
 // ══════════════════════════════════════
 // CONFIG — reads from desktop localStorage
 // ══════════════════════════════════════
-let KEY = '', SECRET = '', MULTIPLIER = 50, MAX_LEVERAGE = 100;
+let KEY = '', SECRET = '', MULTIPLIER = 50, MAX_LEVERAGE = 100, START_EQUITY = 0;
 let PORTFOLIO_NAME = '';
 let splitAdjustments = [];
 let ACTIVE_ID = '';
@@ -1049,6 +1049,7 @@ function loadConfig() {
     KEY            = cfg.key;
     SECRET         = cfg.secret;
     MULTIPLIER     = cfg.multiplier || 50;
+    START_EQUITY   = cfg.startingBalance ? cfg.startingBalance * MULTIPLIER : (cfg.startingEquity || 1000000 * MULTIPLIER);
     MAX_LEVERAGE   = cfg.maxLeverage || 100;
     PORTFOLIO_NAME = cfg.name || 'My Portfolio';
 
@@ -1272,7 +1273,7 @@ async function refresh() {
     if (luEl) luEl.style.color = 'var(--muted)';
 
     // ── Daily log snapshot (keeps YTD current from mobile) ──
-    autoLogDaily(eq, cash, invested);
+    autoLogDaily(eq, cash, invested, dpl, dplPct);
 
     // ── Hero returns (YTD / vs SPY / ITD) ──
     renderHeroReturns(eq);
@@ -1814,7 +1815,7 @@ const BENCH_TTL = 15 * 60 * 1000;  // 15 min
 // Auto-log a daily equity snapshot so the log stays current from mobile too.
 // Only adds an entry if one doesn't already exist for today (avoids clobbering
 // the desktop's richer 'manual' snapshots — mobile uses source 'auto-mobile').
-function autoLogDaily(eqRaw, cashRaw, investedRaw) {
+function autoLogDaily(eqRaw, cashRaw, investedRaw, dplRaw, dplPct) {
   try {
     const td = etDate();                                   // New York date, not UTC
     if (!isWeekdayDate(td) || etMinutes() < 570) return;   // trading days, after the open
@@ -1826,6 +1827,10 @@ function autoLogDaily(eqRaw, cashRaw, investedRaw) {
       cash:     md(cashRaw),
       invested: md(investedRaw),
       positions: cachedPositions.length,
+      day_pl:     md(dplRaw || 0),
+      day_pl_pct: dplPct || 0,
+      total_return:     START_EQUITY ? md(eqRaw) - START_EQUITY : null,
+      total_return_pct: START_EQUITY ? (md(eqRaw) - START_EQUITY) / START_EQUITY * 100 : null,
       source: 'auto-mobile',
     };
     dailyLog.push(snap);
