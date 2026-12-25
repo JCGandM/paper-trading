@@ -2450,8 +2450,13 @@ function switchMobilePortfolio(id) {
   refresh();
   pullBackup().then(changed => { if (changed) refresh(); });
 
-  // Auto-refresh every 30 seconds
-  refreshTimer = setInterval(refresh, 30000);
+  // Auto-refresh every 30 seconds while visible. In the background, every 5 minutes is
+  // enough to keep the daily log going; returning to the page refreshes at once (below).
+  let hiddenTicks = 0;
+  refreshTimer = setInterval(() => {
+    if (document.hidden && ++hiddenTicks % 10) return;
+    refresh();
+  }, 30000);
 
   // Refresh when tab becomes visible again
   document.addEventListener('visibilitychange', () => {
