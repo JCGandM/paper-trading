@@ -1375,17 +1375,27 @@ function isMarketOpen() {
 }
 
 function getRefreshInterval() {
-  return isMarketOpen() ? 15000 : 5 * 60 * 1000; // 15s open, 5min closed
+  if (!isMarketOpen()) return 5 * 60 * 1000;     // 5min closed
+  // A hidden tab still has to catch fills and the 4pm snapshot, just not every 15s.
+  return document.hidden ? 60000 : 15000;
 }
 
-let refreshTimer = null;
-function scheduleNextRefresh() {
+let refreshTimer = null, lastTimedRefresh = 0;
+function scheduleNextRefresh(delay = getRefreshInterval()) {
   if (refreshTimer) clearTimeout(refreshTimer);
+  lastTimedRefresh = lastTimedRefresh || Date.now();
   refreshTimer = setTimeout(async () => {
+    lastTimedRefresh = Date.now();
     await refresh();
     scheduleNextRefresh();
-  }, getRefreshInterval());
+  }, delay);
 }
+// Coming back to the tab: replace the slow background timer with what is left of the normal
+// interval, so data already older than that refreshes at once.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && refreshTimer)
+    scheduleNextRefresh(Math.max(0, getRefreshInterval() - (Date.now() - lastTimedRefresh)));
+});
 
 let fullRefreshCount = 0;
 let todayRealizedPL = 0;  // realized P&L from positions closed/trimmed today (real $, pre-md)
