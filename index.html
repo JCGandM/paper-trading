@@ -4781,7 +4781,7 @@ async function loadSparklines(forceRefresh = false) {
   try {
     const syms      = positions.map(p => p.symbol).join(',');
     const startDate = new Date(Date.now() - 35 * 24 * 3600 * 1000).toISOString().split('T')[0];
-    const baseUrl   = `/v2/stocks/bars?symbols=${syms}&timeframe=1Day&start=${startDate}&limit=35&adjustment=split`;
+    const baseUrl   = `/v2/stocks/bars?symbols=${syms}&timeframe=1Day&start=${startDate}&limit=10000&adjustment=split`; // limit counts bars across ALL symbols
 
     // Follow pagination — Alpaca returns a subset of symbols per page
     const allBars = {};
