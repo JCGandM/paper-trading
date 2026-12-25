@@ -1360,7 +1360,10 @@ async function loadOrders(includeClosed = false) {
     // Still scan open orders in case any just filled
     detectNewFills(openOrders);
   }
-  renderOpenOrders(); renderHistory();
+  renderOpenOrders();
+  // Up to 500 rows that change only on a full fetch: skip the rebuild while the tab is hidden
+  // (showTab draws it on opening).
+  if (includeClosed && document.getElementById('tab-hist').classList.contains('on')) renderHistory();
 }
 
 // ── MARKET HOURS DETECTION ──
@@ -2274,6 +2277,7 @@ function showTab(name) {
   document.querySelectorAll('.tab-btn').forEach(b => {
     if ((b.getAttribute('onclick')||'').includes(`'${name}'`)) b.classList.add('on');
   });
+  if (name === 'hist')     renderHistory();
   if (name === 'chart')    loadChart(lastPeriod);
   if (name === 'log')      renderDailyLog();
   if (name === 'ledger')   renderLedger();
