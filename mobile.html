@@ -1847,6 +1847,23 @@ function setRetChip(id, val) {
   el.className = 'rc-val ' + (val >= 0 ? 'pos' : 'neg');
 }
 
+// The daily equity history only changes once a day, but this runs on every 30s refresh.
+// Share one download per URL for 15 minutes. The URL holds the start and end dates, so a
+// new day or inception date misses the cache, and switching portfolio reloads the page.
+// "Today" stays live either way: the last point is pinned to current equity below.
+const HIST_TTL = 15 * 60 * 1000;
+const histCache = new Map();   // url -> { ts, promise }
+function cachedHistory(url) {
+  const hit = histCache.get(url);
+  if (hit && Date.now() - hit.ts < HIST_TTL) return hit.promise;
+  const entry = { ts: Date.now(), promise: tapi(url) };
+  histCache.set(url, entry);
+  const drop = () => { if (histCache.get(url) === entry) histCache.delete(url); };
+  // Never keep an error or an empty answer.
+  entry.promise.then(h => { if (!h?.timestamp?.length) drop(); }, drop);
+  return entry.promise;
+}
+
 // Portfolio % return from Alpaca's authoritative history API (matches desktop).
 // period: 'YTD' or '1A'. Returns { pct, startDate }.
 async function mobilePortfolioReturn(period) {
@@ -1860,7 +1877,7 @@ async function mobilePortfolioReturn(period) {
       const start = getInceptionDate();
       url = `/v2/account/portfolio/history?start=${start}T00:00:00Z&end=${TODAY_ISO()}T23:59:59Z&timeframe=1D&extended_hours=false`;
     }
-    const hist = await tapi(url);
+    const hist = await cachedHistory(url);
     if (!hist?.timestamp?.length) return { pct: null, startDate: null };
 
     let pts = hist.timestamp
