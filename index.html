@@ -1454,7 +1454,23 @@ async function computeTodayRealized() {
   } catch(e) {
     // If we can't compute it, don't contaminate day P&L — leave at 0
     todayRealizedPL = 0;
+    realizedRetry = true;
   }
+}
+
+// A fill always moves cash or a position's size/cost, so today's fills only need
+// re-reading when one of those (or the day, or the account) changes. Read them on the
+// following refresh too, in case the activity feed lags the balance, plus on every
+// full refresh and after a failed read.
+let realizedKey = null, realizedRechecks = 0, realizedRetry = false;
+async function updateTodayRealized(force) {
+  const key = JSON.stringify([etDate(), activePortId, account.cash,
+    positions.map(p => [p.symbol, p.qty, p.avg_entry_price])]);
+  if (key !== realizedKey) { realizedKey = key; realizedRechecks = 2; }
+  if (!force && !realizedRetry && realizedRechecks <= 0) return;
+  realizedRechecks--;
+  realizedRetry = false;
+  await computeTodayRealized();
 }
 
 async function refresh() {
@@ -1464,7 +1480,7 @@ async function refresh() {
     const doFull = (fullRefreshCount % 10 === 0) || !isMarketOpen();
     fullRefreshCount++;
     await Promise.all([loadAccount(), loadPositions(), loadOrders(doFull)]);
-    await computeTodayRealized();  // realized P&L from today's closed/trimmed positions
+    await updateTodayRealized(doFull);  // realized P&L from today's closed/trimmed positions
     renderPositions(); // re-render after account data confirmed loaded (fixes % of equity race)
     document.getElementById('status-dot').className = 'status-dot live';
     const mktLabel = isMarketOpen() ? '' : ' · mkt closed';
